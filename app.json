@@ -1,4 +1,3 @@
-
 {
   "name": "NUTTERX-MD",
   "description": "WhatsApp bot powered by Baileys. Authentication and bot settings are stored in Heroku PostgreSQL.",
@@ -15,7 +14,8 @@
     "antiedit",
     "autoviewstatus",
     "autolikestatus",
-    "autoread"
+    "autoread",
+    "presence"
   ],
   "buildpacks": [
     {
@@ -89,6 +89,16 @@
     "AUTOREAD": {
       "description": "Enable or disable automatic reading of incoming private and group messages: true or false.",
       "value": "true",
+      "required": false
+    },
+    "PRESENCE_DM": {
+      "description": "Fake presence in private chats: typing, recording or online (online = no fake presence).",
+      "value": "online",
+      "required": false
+    },
+    "PRESENCE_GROUP": {
+      "description": "Fake presence in group chats: typing, recording or online (online = no fake presence).",
+      "value": "online",
       "required": false
     }
   },
