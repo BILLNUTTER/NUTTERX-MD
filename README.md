@@ -1,4 +1,4 @@
- <div align="center">
+<div align="center">
 
 <img src="bot/menu.jpg" alt="NUTTERX-MD WhatsApp Bot" width="100%" />
 
@@ -26,24 +26,24 @@
 <tr>
 <td align="center">
 <a href="https://nutterx-md-pairing.onrender.com">
-<img src="https://img.shields.io/badge/PAIR%20WHATSAPP-25D366?style=for-the-badge&logo=whatsapp&logoColor=white" alt="Pair WhatsApp"/>
+<img src="https://img.shields.io/badge/PAIR%20WHATSAPP-25D366?style=for-the-badge&logo=whatsapp&logoColor=white" alt="Pair WhatsApp" height="56"/>
 </a>
 </td>
 <td align="center">
 <a href="https://github.com/BILLNUTTER/NUTTERX-MD/fork">
-<img src="https://img.shields.io/badge/FORK%20REPOSITORY-181717?style=for-the-badge&logo=github&logoColor=white" alt="Fork Repository"/>
+<img src="https://img.shields.io/badge/FORK%20REPOSITORY-181717?style=for-the-badge&logo=github&logoColor=white" alt="Fork Repository" height="56"/>
 </a>
 </td>
 </tr>
 <tr>
 <td align="center">
 <a href="https://nutterx-md-pairing.onrender.com/deploy">
-<img src="https://img.shields.io/badge/DEPLOY%20ON%20HEROKU-6762A6?style=for-the-badge&logo=heroku&logoColor=white" alt="Deploy on Heroku"/>
+<img src="https://img.shields.io/badge/DEPLOY%20ON%20HEROKU-6762A6?style=for-the-badge&logo=heroku&logoColor=white" alt="Deploy on Heroku" height="56"/>
 </a>
 </td>
 <td align="center">
 <a href="https://github.com/BILLNUTTER/NUTTERX-MD/stargazers">
-<img src="https://img.shields.io/github/stars/BILLNUTTER/NUTTERX-MD?style=for-the-badge&logo=github&label=STARS" alt="GitHub Stars"/>
+<img src="https://img.shields.io/github/stars/BILLNUTTER/NUTTERX-MD?style=for-the-badge&logo=github&label=STARS" alt="GitHub Stars" height="56"/>
 </a>
 </td>
 </tr>
