@@ -88,7 +88,7 @@
     },
     "AUTOREAD": {
       "description": "Enable or disable automatic reading of incoming private and group messages: true or false.",
-      "value": "true",
+      "value": "false",
       "required": false
     },
     "PRESENCE_DM": {
