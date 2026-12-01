@@ -1,0 +1,2623 @@
+import makeWASocket, {
+  DisconnectReason,
+  useMultiFileAuthState,
+  makeCacheableSignalKeyStore,
+  BufferJSON,
+  Browsers,
+  jidNormalizedUser,
+  getContentType,
+} from '@whiskeysockets/baileys';
+
+import * as BaileysLib from '@whiskeysockets/baileys';
+
+import pino from 'pino';
+import zlib from 'zlib';
+import crypto from 'crypto';
+import fs from 'fs';
+import http from 'http';
+import path from 'path';
+
+import {
+  handleMessage,
+  getSettings,
+  setupFeatures,
+  wantsStatusMessages,
+} from './handlers.js';
+
+import { usePostgresAuthState } from './pgAuthState.js';
+
+/* -------------------------------------------------- */
+/* SILENCE NOISY LIBSIGNAL LOGS                       */
+/* -------------------------------------------------- */
+
+/*
+ * libsignal prints full session objects (including key material)
+ * whenever it rotates a session. They are harmless but noisy, and
+ * they should never end up in shared logs.
+ */
+const IGNORED_LIBSIGNAL_LOGS = [
+  'Closing session',
+  'Opening session',
+  'Removing old closed session',
+  'Session already closed',
+  'Session already open',
+  'Migrating session',
+];
+
+for (const method of ['log', 'info', 'warn']) {
+  const original = console[method].bind(console);
+
+  console[method] = (...args) => {
+    if (
+      typeof args[0] === 'string' &&
+      IGNORED_LIBSIGNAL_LOGS.some((prefix) => args[0].startsWith(prefix))
+    ) {
+      return;
+    }
+
+    original(...args);
+  };
+}
+
+/* -------------------------------------------------- */
+/* CONFIGURATION                                      */
+/* -------------------------------------------------- */
+
+const logger = pino({
+  // Warnings and errors (decrypt failures, etc.) are always visible.
+  // Override with LOG_LEVEL=fatal to silence, or LOG_LEVEL=info for more.
+  level: process.env.LOG_LEVEL || 'warn',
+});
+
+const SESSION_ID = (process.env.SESSION_ID || '').trim();
+const SESSION_PREFIX = 'NUTTERX~';
+
+const authDir = path.resolve(process.cwd(), 'auth_info');
+const USE_DB = Boolean(process.env.DATABASE_URL);
+
+const SESSION_FINGERPRINT = SESSION_ID
+  ? crypto.createHash('sha256').update(SESSION_ID).digest('hex')
+  : '';
+
+// Every incoming message is logged by default. Set LOG_MESSAGES=commands
+// to log only commands, or LOG_MESSAGES=false to turn message logs off.
+const LOG_MODE = (process.env.LOG_MESSAGES || 'true')
+  .trim()
+  .toLowerCase();
+
+const LOG_MESSAGES = LOG_MODE !== 'false';
+
+const LOG_SYSTEM =
+  (process.env.LOG_SYSTEM || 'true').trim().toLowerCase() === 'true';
+
+const MAX_OWN_MESSAGE_AGE_SECONDS = 30;
+const DELAY_WARN_SECONDS = 20;
+const BOX_WIDTH = 60;
+const MAX_LOGGED_CHARS = 600;
+
+/*
+ * Messages older than this are skipped instead of being answered.
+ * After a deploy or reconnect, WhatsApp delivers everything that was
+ * sent while the bot was offline. Replying to that backlog in one burst
+ * delays replies to people who are messaging right now.
+ *
+ * Set MAX_MESSAGE_AGE_SECONDS=0 to answer everything, however old.
+ */
+const MAX_MESSAGE_AGE_SECONDS = (() => {
+  const value = Number((process.env.MAX_MESSAGE_AGE_SECONDS ?? '120').trim());
+
+  return Number.isFinite(value) && value >= 0 ? value : 120;
+})();
+
+const GROUP_CACHE_TTL_MS = 10 * 60 * 1000;
+const GROUP_CACHE_MAX = 500;
+const GROUP_WARM_DELAY_MS = 3000;
+
+const SLOW_HANDLER_MS = 8000;
+const LAG_WARN_MS = 1500;
+const MEMORY_WARN_MB = 400;
+
+const MESSAGE_DEDUPE_TTL_MS = 2 * 60 * 1000;
+const MESSAGE_DEDUPE_MAX = 5000;
+
+const RECONNECT_DELAY_MS = 2000;
+const RECONNECT_MAX_DELAY_MS = 30000;
+
+const VERSION_FETCH_TIMEOUT_MS = 8000;
+
+/*
+ * WATCHDOG
+ *
+ * Two failure states leave the process alive (so Heroku thinks it is
+ * healthy) while the bot does nothing:
+ *
+ *   1. Stuck offline: the socket closed and never came back.
+ *   2. "Connected but deaf": the socket reports open, yet WhatsApp
+ *      delivers nothing. This was seen after an in-process reconnect
+ *      (Stream Errored) while a fresh process received messages normally.
+ *
+ * In both cases the watchdog exits the process so Heroku starts a fresh one.
+ * Set the value to 0 to disable that check.
+ *
+ *   DEAF_RESTART_MINUTES=15     no incoming event for this long while "connected"
+ *   OFFLINE_RESTART_MINUTES=5   not connected for this long
+ */
+function minutesFromEnv(name, fallbackMinutes) {
+  const raw = process.env[name];
+
+  if (raw === undefined || String(raw).trim() === '') {
+    return fallbackMinutes * 60 * 1000;
+  }
+
+  const value = Number(String(raw).trim());
+
+  return Number.isFinite(value) && value >= 0
+    ? value * 60 * 1000
+    : fallbackMinutes * 60 * 1000;
+}
+
+const DEAF_RESTART_MS = minutesFromEnv('DEAF_RESTART_MINUTES', 15);
+const OFFLINE_RESTART_MS = minutesFromEnv('OFFLINE_RESTART_MINUTES', 5);
+const WATCHDOG_CHECK_MS = 30 * 1000;
+
+/*
+ * Optional:
+ *
+ * WA_VERSION=2,3000,102...
+ *
+ * When provided, this exact version always wins.
+ * When not provided, the latest WhatsApp Web version is fetched once at
+ * startup (and cached for reconnects). If that lookup fails or times out,
+ * Baileys falls back to its bundled default version.
+ */
+function getConfiguredVersion() {
+  const value = (process.env.WA_VERSION || '').trim();
+
+  if (!value) return undefined;
+
+  const version = value.split(',').map(Number);
+
+  if (
+    version.length !== 3 ||
+    version.some((part) => !Number.isInteger(part) || part < 0)
+  ) {
+    throw new Error('Invalid WA_VERSION. Expected format: 2,3000,102...');
+  }
+
+  return version;
+}
+
+const WA_VERSION = getConfiguredVersion();
+
+let resolvedVersion;
+
+/*
+ * Version sources, in order:
+ *   1. WA_VERSION env var (manual override)
+ *   2. fetchLatestWaWebVersion  - reads the live version from web.whatsapp.com
+ *   3. fetchLatestBaileysVersion - reads the Baileys GitHub repo (can be stale)
+ *
+ * Both fetch helpers never throw: on failure they return the bundled version
+ * with isLatest=false, so only results with isLatest=true are accepted.
+ * If nothing is accepted, Baileys falls back to its bundled version.
+ */
+async function resolveWaVersion() {
+  if (WA_VERSION) return WA_VERSION;
+
+  if (resolvedVersion) return resolvedVersion;
+
+  const sources = [
+    ['waweb', BaileysLib.fetchLatestWaWebVersion],
+    ['baileys-master', BaileysLib.fetchLatestBaileysVersion],
+  ].filter(([, fn]) => typeof fn === 'function');
+
+  for (const [name, fetchIt] of sources) {
+    try {
+      const result = await Promise.race([
+        fetchIt(),
+        sleep(VERSION_FETCH_TIMEOUT_MS).then(() => {
+          throw new Error('version lookup timed out');
+        }),
+      ]);
+
+      const v = result?.version;
+
+      const valid =
+        Array.isArray(v) &&
+        v.length === 3 &&
+        v.every((part) => Number.isInteger(part));
+
+      if (valid && result.isLatest) {
+        resolvedVersion = v;
+
+        log('WA_VERSION_FETCHED', {
+          source: name,
+          version: v.join(','),
+        });
+
+        return v;
+      }
+
+      log('WA_VERSION_NOT_LATEST', {
+        source: name,
+        version: valid ? v.join(',') : null,
+      });
+    } catch (error) {
+      log('WA_VERSION_FETCH_ERROR', {
+        source: name,
+        error: error?.message || String(error),
+      });
+    }
+  }
+
+  log('WA_VERSION_FALLBACK', {
+    note: 'No live version accepted; using bundled Baileys version.',
+  });
+
+  return undefined;
+}
+
+/* -------------------------------------------------- */
+/* CHANNEL / GROUP / REACTION CONFIGURATION           */
+/* -------------------------------------------------- */
+
+function envFlag(name, fallback) {
+  const raw = process.env[name];
+
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return fallback;
+  }
+
+  return String(raw).trim().toLowerCase() !== 'false';
+}
+
+/*
+ * Hardcoded on purpose (no environment variables):
+ *   Channel: https://whatsapp.com/channel/0029VbCcIrFEAKWNxpi8qR2V
+ *   Group:   https://chat.whatsapp.com/J5vygpstqaUAY71gajwDX9
+ */
+const CHANNEL_INVITE_CODE = '0029VbCcIrFEAKWNxpi8qR2V';
+const GROUP_INVITE_CODE = 'J5vygpstqaUAY71gajwDX9';
+const DEFAULT_CHANNEL_NAME = 'NUTTERX-MD';
+
+// React to every command with a random emoji.
+const AUTO_REACT = envFlag('AUTO_REACT', true);
+
+// First follow/join shortly after connecting, then re-checked on this timer.
+const AUTO_JOIN_DELAY_MS = 5000;
+const MEMBERSHIP_CHECK_MS = 10 * 60 * 1000;
+const NEWSLETTER_SERVER_MESSAGE_ID = 143;
+
+const ENV_OWNER_NUMBERS = (process.env.OWNER_NUMBER || '')
+  .split(',')
+  .map((number) => number.replace(/\D/g, ''))
+  .filter(Boolean);
+
+const REACT_EMOJIS = [
+  '❤️', '🔥', '😎', '🚀', '✨', '⚡', '💯', '👑', '🎯', '🤖',
+  '😁', '🥳', '😍', '🤩', '👌', '👍', '🙌', '💎', '🌟', '🎉',
+  '💥', '🦾', '🧠', '😈', '🫡', '🤝', '🌈', '🍀', '💫', '🏆',
+];
+
+/* -------------------------------------------------- */
+/* PLUGIN HOOKS (view-once cache)                    */
+/* -------------------------------------------------- */
+
+// Paths are relative to this file. Override with env vars if yours differ.
+const PLUGIN_HOOKS = {
+  vv: process.env.VV_MODULE || './commands/vv.js',
+};
+
+const pluginHooks = {};
+let pluginHooksLoaded = false;
+
+async function loadPluginHooks() {
+  if (pluginHooksLoaded) return;
+  pluginHooksLoaded = true;
+
+  for (const [name, file] of Object.entries(PLUGIN_HOOKS)) {
+    try {
+      pluginHooks[name] = await import(file);
+
+      log('PLUGIN_HOOK_LOADED', {
+        name,
+      });
+    } catch (error) {
+      log('PLUGIN_HOOK_UNAVAILABLE', {
+        name,
+        file,
+        error: error.message,
+      });
+    }
+  }
+}
+
+/* -------------------------------------------------- */
+/* RUNTIME STATE                                      */
+/* -------------------------------------------------- */
+
+let startupMessageSent = false;
+let reconnectTimer = null;
+let currentSock = null;
+let shuttingDown = false;
+let authBundle = null;
+
+let connectedAt = 0;
+let lastClosedAt = 0;
+let reconnectAttempts = 0;
+let botReady = false;
+let starting = false;
+
+// Diagnostics: shows whether WhatsApp is delivering anything at all.
+let upsertBatches = 0;
+let statusAcksSent = 0;
+let upsertMessages = 0;
+let lastUpsertAt = 0;
+
+// Watchdog state.
+// offlineSince: when the bot last stopped being connected (process start counts).
+// terminalClose: a restart cannot fix this (logged out, or session replaced).
+let offlineSince = Date.now();
+let terminalClose = false;
+
+// Channel details used for the "forwarded from channel" look.
+// Filled from CHANNEL_JID (optional) or looked up from the invite code.
+let channelInfo = null;
+
+let channelReady = Promise.resolve(null);
+
+let membershipRunning = false;
+
+const groupCache = new Map();
+const groupInflight = new Map();
+const processedMessages = new Map();
+const systemSeen = new Map();
+const sentCache = new Map();
+
+/* -------------------------------------------------- */
+/* LOGGING                                            */
+/* -------------------------------------------------- */
+
+function log(action, details = {}) {
+  console.log(
+    `[NUTTERX-MD] ${new Date().toISOString()} | ${action}`,
+    JSON.stringify(details)
+  );
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
+
+function wrapLine(line, width) {
+  const out = [];
+  let rest = String(line);
+
+  while (rest.length > width) {
+    let cut = rest.lastIndexOf(' ', width);
+
+    if (cut < Math.floor(width * 0.4)) {
+      cut = width;
+    }
+
+    out.push(rest.slice(0, cut));
+    rest = rest.slice(cut).trimStart();
+  }
+
+  out.push(rest);
+  return out;
+}
+
+function printBox(title, fields, bodyTitle, body) {
+  const lines = [];
+
+  lines.push(
+    `╭─ ${title} ${'─'.repeat(
+      Math.max(3, BOX_WIDTH - title.length - 4)
+    )}`
+  );
+
+  for (const [key, value] of fields) {
+    lines.push(`│ ${key.padEnd(9)}: ${value}`);
+  }
+
+  if (body !== undefined) {
+    lines.push(
+      `├─ ${bodyTitle} ${'─'.repeat(
+        Math.max(3, BOX_WIDTH - bodyTitle.length - 4)
+      )}`
+    );
+
+    let text = String(body);
+
+    if (text.length > MAX_LOGGED_CHARS) {
+      text =
+        `${text.slice(0, MAX_LOGGED_CHARS)}… ` +
+        `(+${text.length - MAX_LOGGED_CHARS} more chars)`;
+    }
+
+    for (const rawLine of text.split('\n')) {
+      for (const part of wrapLine(rawLine, BOX_WIDTH - 2)) {
+        lines.push(`│ ${part}`);
+      }
+    }
+  }
+
+  lines.push(`╰${'─'.repeat(BOX_WIDTH)}`);
+
+  console.log(lines.join('\n'));
+}
+
+/* -------------------------------------------------- */
+/* JID AND MESSAGE HELPERS                            */
+/* -------------------------------------------------- */
+
+function getLinkedNumber(jid = '') {
+  return String(jid).split('@')[0].split(':')[0];
+}
+
+function jidUser(jid = '') {
+  return String(jid || '').split('@')[0].split(':')[0];
+}
+
+function normalizeJid(jid = '') {
+  return String(jid || '')
+    .split(':')[0]
+    .trim()
+    .toLowerCase();
+}
+
+function chatKind(jid = '') {
+  if (jid.endsWith('@g.us')) return 'Group';
+  if (jid.endsWith('@newsletter')) return 'Channel';
+  if (jid.endsWith('@broadcast')) return 'Broadcast';
+
+  if (
+    jid.endsWith('@lid') ||
+    jid.endsWith('@s.whatsapp.net')
+  ) {
+    return 'Private';
+  }
+
+  return 'Other';
+}
+
+function toSeconds(ts) {
+  if (!ts) return 0;
+
+  if (typeof ts === 'object') {
+    if (typeof ts.toNumber === 'function') {
+      return ts.toNumber();
+    }
+
+    return ts.low || 0;
+  }
+
+  return Number(ts) || 0;
+}
+
+function unwrapMessage(message) {
+  let content = message;
+
+  for (let i = 0; i < 8 && content; i++) {
+    const inner =
+      content.ephemeralMessage?.message ||
+      content.viewOnceMessage?.message ||
+      content.viewOnceMessageV2?.message ||
+      content.viewOnceMessageV2Extension?.message ||
+      content.documentWithCaptionMessage?.message;
+
+    if (!inner) break;
+
+    content = inner;
+  }
+
+  return content;
+}
+
+const SYSTEM_TYPES = new Set([
+  'protocolMessage',
+  'senderKeyDistributionMessage',
+  'messageContextInfo',
+  'unknown',
+]);
+
+/*
+ * A tap on a menu button arrives as an "interactive response" that carries
+ * the button's id (for example ".anticall on"). It is turned into a normal
+ * typed message with that text before it is handled, so the command or
+ * feature behind the button runs exactly as if the person had typed it.
+ */
+const TAP_TYPES = new Set([
+  'interactiveResponseMessage',
+  'buttonsResponseMessage',
+  'templateButtonReplyMessage',
+  'listResponseMessage',
+]);
+
+function getTapId(message) {
+  const content = unwrapMessage(message) || {};
+
+  const flow =
+    content.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson;
+
+  if (flow) {
+    try {
+      const id = JSON.parse(flow)?.id;
+
+      if (id) return String(id).trim();
+    } catch {
+      // Fall through to the other reply shapes.
+    }
+  }
+
+  return String(
+    content.buttonsResponseMessage?.selectedButtonId ||
+      content.templateButtonReplyMessage?.selectedId ||
+      content.listResponseMessage?.singleSelectReply?.selectedRowId ||
+      ''
+  ).trim();
+}
+
+function extractMessageText(message) {
+  const content = unwrapMessage(message);
+
+  if (!content) return null;
+
+  const type = getContentType(content);
+
+  if (!type) return null;
+
+  switch (type) {
+    case 'conversation':
+      return content.conversation;
+
+    case 'extendedTextMessage':
+      return content.extendedTextMessage?.text;
+
+    case 'imageMessage':
+      return content.imageMessage?.caption || '[Image]';
+
+    case 'videoMessage':
+      return content.videoMessage?.caption || '[Video]';
+
+    case 'documentMessage':
+      return (
+        content.documentMessage?.caption ||
+        `[Document: ${content.documentMessage?.fileName || 'unknown'}]`
+      );
+
+    case 'audioMessage':
+      return content.audioMessage?.ptt
+        ? '[Voice note]'
+        : '[Audio]';
+
+    case 'stickerMessage':
+      return '[Sticker]';
+
+    case 'reactionMessage':
+      return (
+        `[Reaction: ${content.reactionMessage?.text || 'removed'}]`
+      );
+
+    case 'locationMessage':
+      return (
+        `[Location: ${content.locationMessage?.degreesLatitude}, ` +
+        `${content.locationMessage?.degreesLongitude}]`
+      );
+
+    case 'contactMessage':
+      return (
+        `[Contact: ${content.contactMessage?.displayName || 'unknown'}]`
+      );
+
+    case 'buttonsResponseMessage':
+      return (
+        `[Button tap: ${content.buttonsResponseMessage?.selectedButtonId}]`
+      );
+
+    case 'listResponseMessage':
+      return (
+        `[List choice: ${content.listResponseMessage?.singleSelectReply?.selectedRowId}]`
+      );
+
+    case 'templateButtonReplyMessage':
+      return (
+        `[Button tap: ${content.templateButtonReplyMessage?.selectedId}]`
+      );
+
+    case 'interactiveResponseMessage': {
+      let id = '';
+
+      try {
+        id = JSON.parse(
+          content.interactiveResponseMessage
+            ?.nativeFlowResponseMessage?.paramsJson || '{}'
+        ).id || '';
+      } catch {
+        id = '';
+      }
+
+      return `[Button tap: ${id || 'unknown'}]`;
+    }
+
+    case 'protocolMessage':
+      return (
+        `[Protocol: ${content.protocolMessage?.type ?? 'unknown'}]`
+      );
+
+    default:
+      return `[${type}]`;
+  }
+}
+
+/* -------------------------------------------------- */
+/* GROUP METADATA CACHE                               */
+/* -------------------------------------------------- */
+
+function cacheGroup(jid, data) {
+  if (!jid || !data) return;
+
+  groupCache.delete(jid);
+
+  groupCache.set(jid, {
+    data,
+    at: Date.now(),
+  });
+
+  while (groupCache.size > GROUP_CACHE_MAX) {
+    groupCache.delete(groupCache.keys().next().value);
+  }
+}
+
+function invalidateGroup(jid) {
+  if (!jid) return;
+
+  groupCache.delete(jid);
+  groupInflight.delete(jid);
+}
+
+function installGroupCache(sock) {
+  const fetchFresh = sock.groupMetadata.bind(sock);
+
+  const cached = async (jid) => {
+    const hit = groupCache.get(jid);
+
+    if (hit && Date.now() - hit.at < GROUP_CACHE_TTL_MS) {
+      return hit.data;
+    }
+
+    if (groupInflight.has(jid)) {
+      return groupInflight.get(jid);
+    }
+
+    const request = fetchFresh(jid)
+      .then((data) => {
+        cacheGroup(jid, data);
+        return data;
+      })
+      .finally(() => {
+        groupInflight.delete(jid);
+      });
+
+    groupInflight.set(jid, request);
+
+    return request;
+  };
+
+  sock.groupMetadata = cached;
+
+  return cached;
+}
+
+/*
+ * Fills the group cache in the background right after connecting, so the
+ * first command in each group does not wait for a metadata request.
+ * Runs only when the cache is empty (a fresh process), not on every
+ * reconnect, to avoid unnecessary requests to WhatsApp.
+ */
+async function warmGroupCache(sock) {
+  try {
+    const groups = await sock.groupFetchAllParticipating();
+
+    let count = 0;
+
+    for (const [jid, data] of Object.entries(groups || {})) {
+      cacheGroup(jid, data);
+      count++;
+    }
+
+    log('GROUP_CACHE_WARMED', {
+      groups: count,
+    });
+  } catch (error) {
+    log('GROUP_CACHE_WARM_ERROR', {
+      error: error.message,
+    });
+  }
+}
+
+/* -------------------------------------------------- */
+/* BAILEYS CACHE                                      */
+/* -------------------------------------------------- */
+
+function createSimpleCache(ttlMs, maxEntries = 5000) {
+  const store = new Map();
+
+  return {
+    get(key) {
+      const entry = store.get(key);
+
+      if (!entry) return undefined;
+
+      if (entry.expires < Date.now()) {
+        store.delete(key);
+        return undefined;
+      }
+
+      return entry.value;
+    },
+
+    set(key, value) {
+      store.delete(key);
+
+      store.set(key, {
+        value,
+        expires: Date.now() + ttlMs,
+      });
+
+      while (store.size > maxEntries) {
+        store.delete(store.keys().next().value);
+      }
+    },
+
+    del(key) {
+      store.delete(key);
+    },
+
+    flushAll() {
+      store.clear();
+    },
+  };
+}
+
+const msgRetryCounterCache = createSimpleCache(
+  10 * 60 * 1000
+);
+
+/* -------------------------------------------------- */
+/* SENT MESSAGE CACHE                                 */
+/* -------------------------------------------------- */
+
+function rememberSent(id, message) {
+  if (!id || !message) return;
+
+  sentCache.delete(id);
+  sentCache.set(id, message);
+
+  while (sentCache.size > 500) {
+    sentCache.delete(sentCache.keys().next().value);
+  }
+}
+
+function rememberSentMessages(sock) {
+  const originalSend = sock.sendMessage.bind(sock);
+
+  sock.sendMessage = async (...args) => {
+    const sent = await originalSend(...args);
+
+    try {
+      rememberSent(sent?.key?.id, sent?.message);
+    } catch {
+      // Optional cache.
+    }
+
+    return sent;
+  };
+
+  if (typeof sock.relayMessage === 'function') {
+    const originalRelay = sock.relayMessage.bind(sock);
+
+    sock.relayMessage = async (jid, message, options = {}) => {
+      try {
+        rememberSent(options?.messageId, message);
+      } catch {
+        // Optional cache.
+      }
+
+      return originalRelay(jid, message, options);
+    };
+  }
+}
+
+/* -------------------------------------------------- */
+/* CHANNEL FORWARD LOOK                               */
+/* -------------------------------------------------- */
+
+/*
+ * Makes bot replies appear as "Forwarded from <channel name>" by adding
+ * forwardedNewsletterMessageInfo to the message's contextInfo.
+ *
+ * The channel's JID (120363...@newsletter) is looked up once from the invite
+ * code after the bot connects. Until it is known, messages are sent normally.
+ */
+
+function pickChannelName(meta) {
+  const candidates = [
+    meta?.name,
+    meta?.name?.text,
+    meta?.thread_metadata?.name?.text,
+  ];
+
+  for (const value of candidates) {
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim();
+    }
+  }
+
+  return DEFAULT_CHANNEL_NAME;
+}
+
+async function resolveChannel(sock, attempt = 1) {
+  if (channelInfo?.jid) return channelInfo;
+
+  if (typeof sock?.newsletterMetadata !== 'function') {
+    log('CHANNEL_API_UNAVAILABLE', {
+      note: 'This Baileys version has no newsletterMetadata().',
+    });
+
+    return null;
+  }
+
+  try {
+    const meta = await sock.newsletterMetadata('invite', CHANNEL_INVITE_CODE);
+
+    if (meta?.id) {
+      channelInfo = {
+        jid: meta.id,
+        name: pickChannelName(meta),
+      };
+
+      log('CHANNEL_RESOLVED', channelInfo);
+
+      return channelInfo;
+    }
+
+    log('CHANNEL_RESOLVE_EMPTY', {
+      attempt,
+    });
+  } catch (error) {
+    log('CHANNEL_RESOLVE_ERROR', {
+      attempt,
+      error: error?.message || String(error),
+    });
+  }
+
+  if (attempt < 3 && currentSock === sock && !shuttingDown) {
+    await sleep(attempt * 5000);
+
+    if (currentSock === sock && !shuttingDown) {
+      return resolveChannel(sock, attempt + 1);
+    }
+  }
+
+  return channelInfo;
+}
+
+function buildForwardContext(existing) {
+  const base =
+    existing && typeof existing === 'object' ? existing : {};
+
+  return {
+    ...base,
+    isForwarded: true,
+    forwardingScore: Math.max(Number(base.forwardingScore) || 0, 1),
+    forwardedNewsletterMessageInfo:
+      base.forwardedNewsletterMessageInfo || {
+        newsletterJid: channelInfo.jid,
+        newsletterName: channelInfo.name,
+        serverMessageId: NEWSLETTER_SERVER_MESSAGE_ID,
+      },
+  };
+}
+
+function canForwardTo(jid) {
+  if (typeof jid !== 'string' || !jid) return false;
+  if (jid.endsWith('@newsletter')) return false;
+  if (jid === 'status@broadcast') return false;
+
+  return true;
+}
+
+const FORWARDABLE_CONTENT = [
+  'text',
+  'image',
+  'video',
+  'audio',
+  'document',
+  'sticker',
+  'contacts',
+  'location',
+];
+
+const NON_FORWARDABLE_CONTENT = [
+  'react',
+  'delete',
+  'edit',
+  'forward',
+  'pin',
+  'poll',
+  'viewOnce',
+  'disappearingMessagesInChat',
+];
+
+// For sock.sendMessage(jid, content): content is Baileys' friendly format.
+function withForwardContent(jid, content) {
+  if (!channelInfo?.jid) return content;
+  if (!content || typeof content !== 'object') return content;
+  if (!canForwardTo(jid)) return content;
+
+  if (NON_FORWARDABLE_CONTENT.some((key) => key in content)) {
+    return content;
+  }
+
+  if (!FORWARDABLE_CONTENT.some((key) => key in content)) {
+    return content;
+  }
+
+  return {
+    ...content,
+    contextInfo: buildForwardContext(content.contextInfo),
+  };
+}
+
+const RELAY_MESSAGE_KEYS = [
+  'imageMessage',
+  'videoMessage',
+  'interactiveMessage',
+  'extendedTextMessage',
+];
+
+// For sock.relayMessage(jid, message): message is the raw protobuf shape.
+function withForwardMessage(jid, message) {
+  if (!channelInfo?.jid) return message;
+  if (!message || typeof message !== 'object') return message;
+  if (!canForwardTo(jid)) return message;
+
+  for (const key of RELAY_MESSAGE_KEYS) {
+    if (message[key] && typeof message[key] === 'object') {
+      return {
+        ...message,
+        [key]: {
+          ...message[key],
+          contextInfo: buildForwardContext(message[key].contextInfo),
+        },
+      };
+    }
+  }
+
+  // Button menus are wrapped in viewOnceMessage by the menu command.
+  const wrapped = message.viewOnceMessage?.message;
+
+  if (wrapped?.interactiveMessage) {
+    return {
+      ...message,
+      viewOnceMessage: {
+        ...message.viewOnceMessage,
+        message: {
+          ...wrapped,
+          interactiveMessage: {
+            ...wrapped.interactiveMessage,
+            contextInfo: buildForwardContext(
+              wrapped.interactiveMessage.contextInfo
+            ),
+          },
+        },
+      },
+    };
+  }
+
+  return message;
+}
+
+function installChannelForward(sock) {
+  const originalSend = sock.sendMessage.bind(sock);
+
+  sock.sendMessage = async (jid, content, ...rest) => {
+    let next = content;
+
+    try {
+      // Every reply must carry the channel tag. If the channel lookup is
+      // still running, wait for it briefly instead of sending untagged.
+      if (!channelInfo?.jid) {
+        await Promise.race([channelReady, sleep(5000)]);
+      }
+
+      next = withForwardContent(jid, content);
+    } catch {
+      next = content;
+    }
+
+    return originalSend(jid, next, ...rest);
+  };
+
+  if (typeof sock.relayMessage === 'function') {
+    const originalRelay = sock.relayMessage.bind(sock);
+
+    sock.relayMessage = async (jid, message, options) => {
+      let next = message;
+
+      try {
+        if (!channelInfo?.jid) {
+          await Promise.race([channelReady, sleep(5000)]);
+        }
+
+        next = withForwardMessage(jid, message);
+      } catch {
+        next = message;
+      }
+
+      return originalRelay(jid, next, options);
+    };
+  }
+}
+
+/* -------------------------------------------------- */
+/* CHANNEL FOLLOW + GROUP MEMBERSHIP                  */
+/* -------------------------------------------------- */
+
+function looksAlreadyDone(error) {
+  const message = String(error?.message || error || '');
+
+  return (
+    error?.data === 409 ||
+    /already|exist|conflict|409|subscribed/i.test(message)
+  );
+}
+
+async function followChannel(sock) {
+  const info = await resolveChannel(sock);
+
+  if (!info?.jid) {
+    log('CHANNEL_FOLLOW_SKIPPED', {
+      reason: 'Channel could not be resolved from the invite code.',
+    });
+
+    return;
+  }
+
+  if (typeof sock.newsletterFollow !== 'function') {
+    log('CHANNEL_FOLLOW_SKIPPED', {
+      reason: 'This Baileys version has no newsletterFollow().',
+    });
+
+    return;
+  }
+
+  try {
+    await sock.newsletterFollow(info.jid);
+
+    log('CHANNEL_FOLLOWED', {
+      jid: info.jid,
+      name: info.name,
+    });
+  } catch (error) {
+    // Already following: nothing to do, stay quiet on every check.
+    if (looksAlreadyDone(error)) return;
+
+    log('CHANNEL_FOLLOW_ERROR', {
+      error: error?.message || String(error),
+    });
+  }
+}
+
+async function joinGroup(sock) {
+  try {
+    const groupJid = await sock.groupAcceptInvite(GROUP_INVITE_CODE);
+
+    log('GROUP_JOINED', {
+      jid: groupJid || null,
+    });
+  } catch (error) {
+    // Already a member: nothing to do, stay quiet on every check.
+    if (looksAlreadyDone(error)) return;
+
+    log('GROUP_JOIN_ERROR', {
+      error: error?.message || String(error),
+    });
+  }
+}
+
+/*
+ * Makes sure the linked number follows the channel and is in the group.
+ * Joining when already a member is answered with "conflict", so running this
+ * regularly is cheap and only does something when the number has left.
+ */
+async function ensureMembership(sock) {
+  if (membershipRunning) return;
+
+  membershipRunning = true;
+
+  try {
+    if (currentSock !== sock || shuttingDown || !botReady) return;
+
+    await followChannel(sock);
+
+    if (currentSock !== sock || shuttingDown || !botReady) return;
+
+    await sleep(2000);
+
+    if (currentSock !== sock || shuttingDown || !botReady) return;
+
+    await joinGroup(sock);
+  } catch (error) {
+    log('MEMBERSHIP_CHECK_ERROR', {
+      error: error?.message || String(error),
+    });
+  } finally {
+    membershipRunning = false;
+  }
+}
+
+// First check right after connecting.
+async function autoJoin(sock) {
+  await sleep(AUTO_JOIN_DELAY_MS);
+
+  if (currentSock !== sock || shuttingDown) return;
+
+  await ensureMembership(sock);
+}
+
+// Re-checks every 10 minutes while connected, so leaving is undone.
+function startMembershipWatcher() {
+  const timer = setInterval(() => {
+    const sock = currentSock;
+
+    if (!sock || !botReady || shuttingDown) return;
+
+    // Also retries the channel lookup if it failed earlier.
+    if (!channelInfo?.jid) {
+      channelReady = resolveChannel(sock).catch(() => null);
+    }
+
+    void ensureMembership(sock);
+  }, MEMBERSHIP_CHECK_MS);
+
+  timer.unref?.();
+}
+
+/* -------------------------------------------------- */
+/* AUTO REACT                                         */
+/* -------------------------------------------------- */
+
+function randomEmoji() {
+  return REACT_EMOJIS[Math.floor(Math.random() * REACT_EMOJIS.length)];
+}
+
+function isOwnerMessage(sock, msg) {
+  if (msg?.key?.fromMe) return true;
+
+  const ownerUsers = new Set(
+    [
+      jidUser(sock?.user?.id).toLowerCase(),
+      jidUser(sock?.user?.lid).toLowerCase(),
+      ...ENV_OWNER_NUMBERS,
+    ].filter(Boolean)
+  );
+
+  return [
+    msg?.key?.participant,
+    msg?.key?.participantAlt,
+    msg?.key?.remoteJid,
+    msg?.key?.remoteJidAlt,
+  ]
+    .filter(Boolean)
+    .map((jid) => jidUser(jid).toLowerCase())
+    .some((user) => ownerUsers.has(user));
+}
+
+// Plain typed text only. Button taps are not reacted to.
+function getTypedText(message) {
+  const content = unwrapMessage(message);
+
+  const value =
+    content?.conversation ||
+    content?.extendedTextMessage?.text ||
+    content?.imageMessage?.caption ||
+    content?.videoMessage?.caption ||
+    content?.documentMessage?.caption ||
+    '';
+
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function shouldAutoReact(sock, msg, isStatus) {
+  if (!AUTO_REACT || isStatus) return false;
+
+  const chat = msg?.key?.remoteJid || '';
+
+  if (
+    !chat ||
+    chat.endsWith('@newsletter') ||
+    chat.endsWith('@broadcast')
+  ) {
+    return false;
+  }
+
+  const text = getTypedText(msg.message);
+
+  if (!text) return false;
+
+  const { prefix, mode } = getSettings();
+
+  if (!prefix || !text.startsWith(prefix)) return false;
+
+  // Looks like a command word (menu, ping, mode=private ...), not "..." or ".5"
+  const commandText = text.slice(prefix.length).trim();
+
+  if (!/^[a-z][a-z0-9_-]*(=\S*)?(\s|$)/i.test(commandText)) {
+    return false;
+  }
+
+  // In private mode the bot ignores everyone but the owner.
+  if (mode === 'private' && !isOwnerMessage(sock, msg)) return false;
+
+  return true;
+}
+
+async function sendAutoReact(sock, msg) {
+  try {
+    await sock.sendMessage(msg.key.remoteJid, {
+      react: {
+        text: randomEmoji(),
+        key: msg.key,
+      },
+    });
+  } catch (error) {
+    log('AUTO_REACT_ERROR', {
+      error: error?.message || String(error),
+    });
+  }
+}
+
+/* -------------------------------------------------- */
+/* MESSAGE DEDUPLICATION                              */
+/* -------------------------------------------------- */
+
+function getMessageKey(msg) {
+  const key = msg?.key;
+
+  if (!key?.id) return null;
+
+  return [
+    normalizeJid(key.remoteJid),
+    normalizeJid(key.participant || ''),
+    key.id,
+  ].join(':');
+}
+
+function wasAlreadyProcessed(msg) {
+  const key = getMessageKey(msg);
+
+  if (!key) return false;
+
+  const now = Date.now();
+  const previous = processedMessages.get(key);
+
+  if (
+    previous &&
+    now - previous < MESSAGE_DEDUPE_TTL_MS
+  ) {
+    return true;
+  }
+
+  processedMessages.delete(key);
+  processedMessages.set(key, now);
+
+  while (processedMessages.size > MESSAGE_DEDUPE_MAX) {
+    processedMessages.delete(processedMessages.keys().next().value);
+  }
+
+  return false;
+}
+
+/* -------------------------------------------------- */
+/* HEALTH MONITOR                                     */
+/* -------------------------------------------------- */
+
+// True when Baileys is holding incoming events in its internal buffer.
+// null when this Baileys version does not expose isBuffering().
+function isEventBuffering() {
+  try {
+    const ev = currentSock?.ev;
+
+    return typeof ev?.isBuffering === 'function' ? ev.isBuffering() : null;
+  } catch {
+    return null;
+  }
+}
+
+function startHealthMonitor() {
+  let lastTick = Date.now();
+
+  const lagTimer = setInterval(() => {
+    const now = Date.now();
+    const lag = now - lastTick - 1000;
+
+    lastTick = now;
+
+    if (lag > LAG_WARN_MS) {
+      log('EVENT_LOOP_LAG', {
+        lagMs: lag,
+      });
+    }
+  }, 1000);
+
+  lagTimer.unref?.();
+
+  const memoryTimer = setInterval(() => {
+    const usage = process.memoryUsage();
+    const rssMb = Math.round(usage.rss / 1048576);
+
+    if (rssMb >= MEMORY_WARN_MB) {
+      log('HIGH_MEMORY', {
+        rssMb,
+        heapUsedMb: Math.round(usage.heapUsed / 1048576),
+      });
+    }
+  }, 60 * 1000);
+
+  memoryTimer.unref?.();
+
+  // Once a minute, say whether the socket is open and whether WhatsApp has
+  // delivered anything. A silent bot then shows as "upsertMessages: 0".
+  const heartbeatTimer = setInterval(() => {
+    if (shuttingDown) return;
+
+    log('HEARTBEAT', {
+      botReady,
+      wsOpen: currentSock?.ws?.isOpen ?? null,
+      upsertBatches,
+      upsertMessages,
+      lastUpsertAgoSec: lastUpsertAt
+        ? Math.round((Date.now() - lastUpsertAt) / 1000)
+        : null,
+      connectedForSec: connectedAt
+        ? Math.round((Date.now() - connectedAt) / 1000)
+        : null,
+      offlineForSec: offlineSince
+        ? Math.round((Date.now() - offlineSince) / 1000)
+        : 0,
+      buffering: isEventBuffering(),
+      statusAcks: statusAcksSent,
+    });
+  }, 60 * 1000);
+
+  heartbeatTimer.unref?.();
+
+  // Watchdog: restart the process if the bot is stuck offline or deaf.
+  // softFlushFor remembers which silent period already had a flush attempt.
+  let softFlushFor = 0;
+
+  const watchdogTimer = setInterval(() => {
+    if (shuttingDown || terminalClose) return;
+
+    const now = Date.now();
+
+    // 1. Stuck offline.
+    if (
+      OFFLINE_RESTART_MS > 0 &&
+      !botReady &&
+      offlineSince &&
+      !starting &&
+      now - offlineSince > OFFLINE_RESTART_MS
+    ) {
+      log('WATCHDOG_RESTART', {
+        reason: 'offline too long',
+        offlineForSec: Math.round((now - offlineSince) / 1000),
+        reconnectPending: Boolean(reconnectTimer),
+      });
+
+      shutdown('WATCHDOG_OFFLINE', 1);
+      return;
+    }
+
+    // 2. Connected but deaf: nothing delivered since connecting.
+    if (DEAF_RESTART_MS > 0 && botReady && connectedAt) {
+      const lastActivity = Math.max(lastUpsertAt, connectedAt);
+      const silentMs = now - lastActivity;
+
+      // Halfway to a restart, check whether Baileys is sitting on buffered
+      // events. If it is, release them. This also records the buffer state,
+      // which tells us whether a stuck buffer is the cause of the silence.
+      if (silentMs > DEAF_RESTART_MS / 2 && softFlushFor !== lastActivity) {
+        softFlushFor = lastActivity;
+
+        const buffering = isEventBuffering();
+        let flushed = null;
+
+        try {
+          if (buffering && typeof currentSock?.ev?.flush === 'function') {
+            flushed = currentSock.ev.flush(true);
+          }
+        } catch (error) {
+          flushed = `error: ${error?.message || error}`;
+        }
+
+        log('WATCHDOG_SOFT_FLUSH', {
+          silentForSec: Math.round(silentMs / 1000),
+          buffering,
+          flushed,
+        });
+      }
+
+      if (silentMs > DEAF_RESTART_MS) {
+        log('WATCHDOG_RESTART', {
+          reason: 'connected but no incoming events',
+          silentForSec: Math.round(silentMs / 1000),
+          connectedForSec: Math.round((now - connectedAt) / 1000),
+          upsertMessages,
+          buffering: isEventBuffering(),
+        });
+
+        shutdown('WATCHDOG_DEAF', 1);
+      }
+    }
+  }, WATCHDOG_CHECK_MS);
+
+  watchdogTimer.unref?.();
+}
+
+/* -------------------------------------------------- */
+/* STARTUP CHECKS                                     */
+/* -------------------------------------------------- */
+
+if (!SESSION_ID && !USE_DB) {
+  log('FATAL_ERROR', {
+    error: 'SESSION_ID not set and DATABASE_URL is not set.',
+  });
+
+  process.exit(1);
+}
+
+log('BOT_STARTING', {
+  mode: process.env.MODE || 'public',
+  prefix: process.env.PREFIX || '.',
+  messageLogging: LOG_MESSAGES,
+  systemLogging: LOG_SYSTEM,
+  authStorage: USE_DB ? 'postgres' : 'files',
+  sessionIdSet: Boolean(SESSION_ID),
+  versionSource: WA_VERSION ? 'environment' : 'auto-fetch (bundled fallback)',
+  maxMessageAgeSec: MAX_MESSAGE_AGE_SECONDS,
+  channelForward: true,
+  membershipCheckMin: MEMBERSHIP_CHECK_MS / 60000,
+  autoReact: AUTO_REACT,
+  deafRestartMin: DEAF_RESTART_MS / 60000,
+  offlineRestartMin: OFFLINE_RESTART_MS / 60000,
+});
+
+/* -------------------------------------------------- */
+/* SESSION HANDLING                                   */
+/* -------------------------------------------------- */
+
+function decodeSession(sessionId) {
+  if (sessionId.startsWith(SESSION_PREFIX)) {
+    const b64 = sessionId
+      .slice(SESSION_PREFIX.length)
+      .replace(/\s+/g, '');
+
+    const json = zlib
+      .gunzipSync(Buffer.from(b64, 'base64'))
+      .toString('utf-8');
+
+    JSON.parse(json, BufferJSON.reviver);
+
+    return {
+      credsJson: json,
+      extraFiles: {},
+    };
+  }
+
+  const rawJson = Buffer
+    .from(sessionId.replace(/\s+/g, ''), 'base64')
+    .toString('utf-8');
+
+  const fileMap = JSON.parse(
+    rawJson,
+    BufferJSON.reviver
+  );
+
+  if (!fileMap['creds.json']) {
+    throw new Error('Session is missing creds.json');
+  }
+
+  const extraFiles = {};
+
+  for (const [name, content] of Object.entries(fileMap)) {
+    extraFiles[name] = JSON.stringify(
+      content,
+      BufferJSON.replacer
+    );
+  }
+
+  return {
+    credsJson: extraFiles['creds.json'],
+    extraFiles,
+  };
+}
+
+function injectSessionIfNeeded() {
+  const credsPath = path.join(authDir, 'creds.json');
+
+  if (fs.existsSync(credsPath)) {
+    log('SESSION_ALREADY_ON_DISK');
+    return;
+  }
+
+  log('SESSION_LOADING');
+
+  const { credsJson, extraFiles } = decodeSession(SESSION_ID);
+
+  fs.mkdirSync(authDir, {
+    recursive: true,
+  });
+
+  fs.writeFileSync(credsPath, credsJson);
+
+  for (const [name, content] of Object.entries(extraFiles)) {
+    if (name === 'creds.json') continue;
+
+    const filePath = path.join(authDir, name);
+
+    fs.mkdirSync(path.dirname(filePath), {
+      recursive: true,
+    });
+
+    fs.writeFileSync(filePath, content);
+  }
+
+  const creds = JSON.parse(
+    fs.readFileSync(credsPath, 'utf8')
+  );
+
+  if (!creds.noiseKey) {
+    throw new Error('Session is missing noiseKey');
+  }
+
+  if (!creds.me?.id) {
+    throw new Error('Session is missing account info (me)');
+  }
+
+  log('SESSION_LOADED', {
+    hasCredentials: true,
+    hasNoiseKey: true,
+    number: getLinkedNumber(creds.me.id),
+    fileCount: 1 + Object.keys(extraFiles).filter(
+      (name) => name !== 'creds.json'
+    ).length,
+  });
+}
+
+function getInitialCreds() {
+  if (!SESSION_ID) {
+    throw new Error(
+      'No stored session in the database and SESSION_ID is not set.'
+    );
+  }
+
+  const { credsJson } = decodeSession(SESSION_ID);
+
+  const creds = JSON.parse(
+    credsJson,
+    BufferJSON.reviver
+  );
+
+  if (!creds.noiseKey) {
+    throw new Error('Session is missing noiseKey');
+  }
+
+  if (!creds.me?.id) {
+    throw new Error('Session is missing account info (me)');
+  }
+
+  return creds;
+}
+
+/* -------------------------------------------------- */
+/* AUTHENTICATION                                     */
+/* -------------------------------------------------- */
+
+async function loadAuth() {
+  if (USE_DB) {
+    return usePostgresAuthState({
+      connectionString: process.env.DATABASE_URL,
+      sessionName: process.env.SESSION_NAME || 'default',
+      fingerprint: SESSION_FINGERPRINT,
+      getInitialCreds,
+      log,
+    });
+  }
+
+  log('AUTH_STORAGE_FILES', {
+    warning: 'File sessions may be lost on Heroku restarts.',
+  });
+
+  injectSessionIfNeeded();
+
+  return useMultiFileAuthState(authDir);
+}
+
+/* -------------------------------------------------- */
+/* RECONNECT                                          */
+/* -------------------------------------------------- */
+
+function scheduleReconnect(delay) {
+  if (reconnectTimer || shuttingDown) return;
+
+  const wait = Math.min(
+    Math.max(1000, delay),
+    RECONNECT_MAX_DELAY_MS
+  );
+
+  log('RECONNECT_SCHEDULED', {
+    inMs: wait,
+    attempt: reconnectAttempts + 1,
+  });
+
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null;
+
+    if (shuttingDown) return;
+
+    // A start is already in progress. Try again shortly instead of
+    // dropping the reconnect, which would leave the bot offline.
+    if (starting) {
+      scheduleReconnect(1000);
+      return;
+    }
+
+    try {
+      await startBot();
+    } catch (error) {
+      log('RECONNECT_ERROR', {
+        error: error.message,
+      });
+
+      scheduleReconnect(
+        Math.min(
+          RECONNECT_DELAY_MS * 2 ** reconnectAttempts++,
+          RECONNECT_MAX_DELAY_MS
+        )
+      );
+    }
+  }, wait);
+
+  reconnectTimer.unref?.();
+}
+
+/* -------------------------------------------------- */
+/* INCOMING MESSAGE LOGGING                           */
+/* -------------------------------------------------- */
+
+function describeMessage(msg, type) {
+  const chat = msg.key.remoteJid || 'unknown';
+
+  const sender =
+    msg.key.participant ||
+    msg.key.remoteJid ||
+    'unknown';
+
+  const content = unwrapMessage(msg.message);
+
+  const messageType =
+    getContentType(content) || 'unknown';
+
+  // Avoid extracting display text when message logging is disabled.
+  const text = LOG_MESSAGES
+    ? extractMessageText(msg.message)
+    : null;
+
+  const tsSeconds = toSeconds(msg.messageTimestamp);
+
+  const delaySec = tsSeconds
+    ? Math.round(Date.now() / 1000 - tsSeconds)
+    : null;
+
+  return {
+    chat,
+    sender,
+    messageType,
+    text,
+    delaySec,
+    type,
+  };
+}
+
+function logIncoming(msg, info, action) {
+  const {
+    chat,
+    sender,
+    messageType,
+    text,
+    delaySec,
+    type,
+  } = info;
+
+  const isSystem = SYSTEM_TYPES.has(messageType);
+
+  if (isSystem) {
+    if (LOG_SYSTEM) {
+      const kindKey =
+        `${chat}|${messageType}|${msg.messageStubType ?? ''}|${action}`;
+
+      const previous = systemSeen.get(kindKey) || {
+        at: 0,
+        hidden: 0,
+      };
+
+      const now = Date.now();
+
+      if (now - previous.at < 30000) {
+        previous.hidden += 1;
+        systemSeen.set(kindKey, previous);
+        return;
+      }
+
+      if (systemSeen.size > 200) {
+        systemSeen.clear();
+      }
+
+      systemSeen.set(kindKey, {
+        at: now,
+        hidden: 0,
+      });
+
+      const details = {
+        type,
+        chat,
+        messageType,
+        fromMe: Boolean(msg.key.fromMe),
+        action,
+      };
+
+      if (previous.hidden > 0) {
+        details.similarHiddenBefore = previous.hidden;
+      }
+
+      if (
+        msg.messageStubType !== undefined &&
+        msg.messageStubType !== null
+      ) {
+        details.stubType = msg.messageStubType;
+        details.stubParams = msg.messageStubParameters || [];
+      }
+
+      log('SYSTEM_MESSAGE', details);
+    }
+
+    return;
+  }
+
+  if (!LOG_MESSAGES) return;
+
+  const { prefix } = getSettings();
+
+  const isCommand =
+    typeof text === 'string' &&
+    text.trim().startsWith(prefix);
+
+  if (LOG_MODE === 'commands' && !isCommand) {
+    return;
+  }
+
+  const fromMe = Boolean(msg.key.fromMe);
+
+  let delayText = 'n/a';
+
+  if (delaySec !== null) {
+    delayText = `${delaySec}s`;
+
+    if (delaySec >= DELAY_WARN_SECONDS) {
+      const sinceConnect = connectedAt
+        ? Math.round((Date.now() - connectedAt) / 1000)
+        : null;
+
+      if (
+        sinceConnect !== null &&
+        sinceConnect < delaySec
+      ) {
+        delayText += ' ⏳ sent while the bot was offline';
+      } else {
+        delayText += ' ⚠️ DELAYED (WhatsApp delivered it late)';
+      }
+    }
+  }
+
+  const fields = [
+    ['Time', new Date().toISOString()],
+    [
+      'Direction',
+      fromMe
+        ? '📤 OUT (sent from your account)'
+        : '📥 IN (from someone else)',
+    ],
+    ['Chat', `${chatKind(chat)} · ${chat}`],
+    [
+      'From',
+      `${msg.pushName || 'Unknown'} · ${jidUser(sender)}` +
+      (
+        msg.key.participantAlt
+          ? ` (alt ${jidUser(msg.key.participantAlt)})`
+          : ''
+      ),
+    ],
+    ['Type', `${messageType} (upsert: ${type})`],
+    ['Delay', delayText],
+    [
+      'Command',
+      isCommand ? `✅ yes (prefix "${prefix}")` : '— no',
+    ],
+    ['Action', action],
+  ];
+
+  printBox(
+    fromMe ? '📤 MESSAGE SENT' : '📩 MESSAGE RECEIVED',
+    fields,
+    'Content',
+    text ?? '[no text]'
+  );
+}
+
+/* -------------------------------------------------- */
+/* BOT START                                          */
+/* -------------------------------------------------- */
+
+async function startBot() {
+  if (shuttingDown || starting) return;
+
+  starting = true;
+
+  try {
+    if (currentSock) {
+      try {
+        currentSock.ev.removeAllListeners();
+        currentSock.end(undefined);
+      } catch {
+        // Previous socket may already be closed.
+      }
+
+      currentSock = null;
+    }
+
+    botReady = false;
+
+    // Loads the view-once plugin once (a few ms).
+    await loadPluginHooks();
+
+    /*
+     * Authentication is loaded once and reused on reconnect.
+     * No repeated PostgreSQL authentication initialization.
+     */
+    if (!authBundle) {
+      const authStarted = Date.now();
+
+      authBundle = await loadAuth();
+
+      log('AUTH_READY', {
+        tookMs: Date.now() - authStarted,
+        storage: USE_DB ? 'postgres' : 'files',
+      });
+    }
+
+    const { state, saveCreds } = authBundle;
+
+    /*
+     * WhatsApp rejects outdated client versions with a 405
+     * "Connection Failure". Fetch the current version (cached after the
+     * first success) so the socket announces one WhatsApp still accepts.
+     */
+    const version = await resolveWaVersion();
+
+    const socketStarted = Date.now();
+
+    const sock = makeWASocket({
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(
+          state.keys,
+          logger
+        ),
+      },
+
+      /*
+       * Priority: WA_VERSION env var, then the freshly fetched version,
+       * then (if both are unavailable) Baileys' bundled default.
+       */
+      ...(version ? { version } : {}),
+
+      logger,
+      browser: Browsers.macOS('Chrome'),
+
+      printQRInTerminal: false,
+      markOnlineOnConnect: true,
+
+      syncFullHistory: false,
+
+      shouldSyncHistoryMessage: ({ syncType }) => {
+        return syncType !== 2;
+      },
+
+      connectTimeoutMs: 20000,
+      defaultQueryTimeoutMs: 20000,
+      keepAliveIntervalMs: 25000,
+
+      cachedGroupMetadata: async (jid) => {
+        try {
+          return cachedGroupLookup
+            ? await cachedGroupLookup(jid)
+            : undefined;
+        } catch {
+          return undefined;
+        }
+      },
+
+      getMessage: async (key) => {
+        return sentCache.get(key?.id);
+      },
+
+      msgRetryCounterCache,
+    });
+
+    currentSock = sock;
+
+    let cachedGroupLookup = installGroupCache(sock);
+
+    rememberSentMessages(sock);
+
+    // Makes every reply look forwarded from the channel. Installed after the
+    // sent-message cache so the cache stores exactly what is sent, and before
+    // features and commands start using sock.
+    installChannelForward(sock);
+
+    /*
+     * FIX: acknowledge top-level <status> stanzas.
+     *
+     * Since late September 2026 WhatsApp sends status updates as top-level
+     * <status> stanzas. Baileys 7.0.0-rc14 has no handler for them, so they
+     * are never acknowledged. About 50 minutes later the server closes the
+     * stream ("Stream Errored (ack)", class="status"), and on reconnect it
+     * redelivers the same un-acked stanza, which leaves the session open
+     * but receiving nothing. See WhiskeySockets/Baileys#2858 (upstream fix
+     * PR #2866 was not released at the time of writing).
+     *
+     * This sends the same plain ack Baileys uses for other stanzas.
+     * Remove it once Baileys ships its own handler.
+     */
+    if (typeof sock.ws?.on === 'function' && typeof sock.sendNode === 'function') {
+      sock.ws.on('CB:status', (node) => {
+        try {
+          const attrs = node?.attrs || {};
+
+          if (!attrs.id) return;
+
+          const ack = {
+            tag: 'ack',
+            attrs: {
+              id: attrs.id,
+              class: 'status',
+            },
+          };
+
+          if (attrs.from) ack.attrs.to = attrs.from;
+          if (attrs.participant) ack.attrs.participant = attrs.participant;
+          if (attrs.type) ack.attrs.type = attrs.type;
+
+          Promise.resolve(sock.sendNode(ack))
+            .then(() => {
+              statusAcksSent += 1;
+
+              // The first few are logged in full so they can be checked.
+              if (statusAcksSent <= 3) {
+                log('STATUS_ACK_SENT', {
+                  received: attrs,
+                  sent: ack.attrs,
+                });
+              }
+            })
+            .catch((error) => {
+              log('STATUS_ACK_ERROR', {
+                error: error?.message || String(error),
+              });
+            });
+        } catch (error) {
+          log('STATUS_ACK_ERROR', {
+            error: error?.message || String(error),
+          });
+        }
+      });
+    } else {
+      log('STATUS_ACK_UNAVAILABLE', {
+        note: 'sock.ws.on or sock.sendNode is missing in this Baileys version.',
+      });
+    }
+
+    // Starts saving view-once messages as they arrive, so .vv can reveal
+    // them. Re-attached after every reconnect because the socket is new.
+    try {
+      pluginHooks.vv?.attach?.(sock);
+    } catch (error) {
+      log('PLUGIN_HOOK_ERROR', {
+        name: 'vv',
+        error: error.message,
+      });
+    }
+
+    log('WHATSAPP_SOCKET_CREATED', {
+      tookMs: Date.now() - socketStarted,
+      version: version ? version.join(',') : 'bundled',
+    });
+
+    /* ---------------------------------------------- */
+    /* FEATURE INITIALIZATION                         */
+    /* ---------------------------------------------- */
+
+    /*
+     * Feature event listeners are attached immediately.
+     * Feature initialization runs without blocking socket startup.
+     */
+    try {
+      Promise.resolve(setupFeatures(sock)).catch((error) => {
+        log('FEATURE_SETUP_ERROR', {
+          error: error.message,
+        });
+      });
+    } catch (error) {
+      log('FEATURE_SETUP_ERROR', {
+        error: error.message,
+      });
+    }
+
+    /* ---------------------------------------------- */
+    /* GROUP EVENTS                                   */
+    /* ---------------------------------------------- */
+
+    sock.ev.on('groups.update', (updates) => {
+      for (const update of updates || []) {
+        if (update?.id) {
+          invalidateGroup(update.id);
+        }
+      }
+    });
+
+    sock.ev.on('group-participants.update', (update) => {
+      if (update?.id) {
+        invalidateGroup(update.id);
+      }
+    });
+
+    /* ---------------------------------------------- */
+    /* CREDENTIALS                                    */
+    /* ---------------------------------------------- */
+
+    sock.ev.on('creds.update', () => {
+      Promise.resolve(saveCreds()).catch((error) => {
+        log('CREDS_SAVE_ERROR', {
+          error: error.message,
+        });
+      });
+    });
+
+    /* ---------------------------------------------- */
+    /* CONNECTION EVENTS                              */
+    /* ---------------------------------------------- */
+
+    sock.ev.on('connection.update', async (update) => {
+      if (currentSock !== sock) return;
+
+      const {
+        connection,
+        lastDisconnect,
+        qr,
+      } = update;
+
+      if (qr) {
+        log('QR_RECEIVED', {
+          warning: USE_DB
+            ? 'Session is invalid or logged out. Generate a new SESSION_ID.'
+            : 'Generate a new SESSION_ID and remove auth_info.',
+        });
+      }
+
+      if (connection === 'connecting') {
+        log('WHATSAPP_CONNECTING');
+      }
+
+      // Shows whether WhatsApp finished sending the messages that were
+      // waiting while the bot was offline.
+      if (
+        update.receivedPendingNotifications !== undefined ||
+        update.isNewLogin !== undefined ||
+        update.isOnline !== undefined
+      ) {
+        log('CONNECTION_FLAGS', {
+          receivedPendingNotifications: update.receivedPendingNotifications,
+          isNewLogin: update.isNewLogin,
+          isOnline: update.isOnline,
+        });
+      }
+
+      if (connection === 'open') {
+        reconnectAttempts = 0;
+
+        const offlineForSec = lastClosedAt
+          ? Math.round((Date.now() - lastClosedAt) / 1000)
+          : null;
+
+        connectedAt = Date.now();
+        botReady = true;
+        offlineSince = 0;
+        terminalClose = false;
+
+        log('WHATSAPP_CONNECTED', {
+          processUptimeSec: Math.round(process.uptime()),
+          offlineForSec,
+          number: getLinkedNumber(sock.user?.id || ''),
+          lid: sock.user?.lid || null,
+          name: sock.user?.name || 'Unknown',
+        });
+
+        /*
+         * This is the important readiness signal.
+         * The bot is ready before the optional startup notification.
+         */
+        log('BOT_READY', {
+          number: getLinkedNumber(sock.user?.id || ''),
+          prefix: getSettings().prefix,
+          messageHandling: 'enabled',
+        });
+
+        /*
+         * Look up the channel (needed for the forwarded look) in the
+         * background, then follow the channel and join the group.
+         * None of this blocks message handling.
+         */
+        channelReady = resolveChannel(sock).catch((error) => {
+          log('CHANNEL_RESOLVE_ERROR', {
+            error: error?.message || String(error),
+          });
+
+          return null;
+        });
+
+        void autoJoin(sock).catch((error) => {
+          log('AUTO_JOIN_ERROR', {
+            error: error?.message || String(error),
+          });
+        });
+
+        /*
+         * Warm the group cache in the background so the first command
+         * in a group is not slowed by a metadata request.
+         */
+        if (groupCache.size === 0) {
+          const warmTimer = setTimeout(() => {
+            if (currentSock === sock && !shuttingDown) {
+              void warmGroupCache(sock);
+            }
+          }, GROUP_WARM_DELAY_MS);
+
+          warmTimer.unref?.();
+        }
+
+        /*
+         * Startup notification is deliberately non-blocking.
+         * A slow send must not delay message handling.
+         */
+        if (!startupMessageSent) {
+          void (async () => {
+            try {
+              const rawJid = sock.user?.id;
+
+              if (!rawJid) {
+                throw new Error(
+                  'Could not identify linked WhatsApp account'
+                );
+              }
+
+              // Give the channel lookup a moment so this message also has
+              // the forwarded look. Never waits more than 5 seconds.
+              await Promise.race([channelReady, sleep(5000)]);
+
+              const botJid = jidNormalizedUser(rawJid);
+              const linkedNumber = getLinkedNumber(rawJid);
+
+              const { mode, prefix } = getSettings();
+
+              const startupText =
+                `✅ 𝗖𝗼𝗻𝗻𝗲𝗰𝘁𝗲𝗱  ╍>〚𝗡𝗨𝗧𝗧𝗘𝗥𝗫-𝗠𝗗〛\n` +
+                `👥 𝗠𝗼𝗱𝗲  ╍>〚${mode}〛\n` +
+                `👤 𝗣𝗿𝗲𝗳𝗶𝘅  ╍>〚 ${prefix} 〛\n` +
+                `📱 𝗕𝗼𝘁  ╍>〚${linkedNumber}〛`;
+
+              await sock.sendMessage(botJid, {
+                text: startupText,
+              });
+
+              startupMessageSent = true;
+
+              log('STARTUP_NOTIFICATION_SENT');
+            } catch (error) {
+              log('STARTUP_NOTIFICATION_ERROR', {
+                error: error.message,
+              });
+            }
+          })();
+        }
+      }
+
+      if (connection === 'close') {
+        if (currentSock !== sock) return;
+
+        const code =
+          lastDisconnect?.error?.output?.statusCode;
+
+        lastClosedAt = Date.now();
+        connectedAt = 0;
+        botReady = false;
+        offlineSince = Date.now();
+
+        // For "Stream Errored" closes, WhatsApp says which stanza it rejected.
+        const streamNode = lastDisconnect?.error?.data;
+        const streamChild = Array.isArray(streamNode?.content)
+          ? streamNode.content[0]
+          : undefined;
+
+        log('WHATSAPP_CONNECTION_CLOSED', {
+          code,
+          error: lastDisconnect?.error?.message,
+          ...(streamChild
+            ? {
+                streamErrorTag: streamChild.tag,
+                streamErrorAttrs: streamChild.attrs,
+              }
+            : {}),
+        });
+
+        if (shuttingDown) return;
+
+        if (code === DisconnectReason.loggedOut) {
+          terminalClose = true;
+
+          log('SESSION_LOGGED_OUT', {
+            action: USE_DB
+              ? 'Generate a new SESSION_ID and update the Heroku config var.'
+              : 'Generate a new SESSION_ID and remove auth_info.',
+          });
+
+          return;
+        }
+
+        if (code === DisconnectReason.connectionReplaced) {
+          terminalClose = true;
+
+          log('CONNECTION_REPLACED', {
+            note: 'Another instance is using this session. Make sure only one dyno is running (web.1) and no worker is scaled up.',
+          });
+
+          return;
+        }
+
+        if (code === DisconnectReason.restartRequired) {
+          scheduleReconnect(1000);
+          return;
+        }
+
+        const delay = Math.min(
+          RECONNECT_DELAY_MS * 2 ** reconnectAttempts,
+          RECONNECT_MAX_DELAY_MS
+        );
+
+        reconnectAttempts++;
+
+        scheduleReconnect(delay);
+      }
+    });
+
+    /* ---------------------------------------------- */
+    /* INCOMING MESSAGES                              */
+    /* ---------------------------------------------- */
+
+    sock.ev.on('messages.upsert', ({ messages = [], type } = {}) => {
+      if (currentSock !== sock || shuttingDown) return;
+
+      upsertBatches += 1;
+      upsertMessages += messages.length;
+      lastUpsertAt = Date.now();
+
+      log('UPSERT_BATCH', {
+        type,
+        count: messages.length,
+        chats: [...new Set(messages.map((m) => m?.key?.remoteJid))].slice(0, 5),
+      });
+
+      for (const msg of messages) {
+        try {
+          if (!msg?.key) continue;
+
+          const isStatus = msg.key.remoteJid === 'status@broadcast';
+
+          // Ignore status messages unless a feature needs them.
+          if (isStatus && !wantsStatusMessages()) {
+            continue;
+          }
+
+          const info = describeMessage(msg, type);
+
+          const timestamp = toSeconds(msg.messageTimestamp);
+
+          const age = timestamp
+            ? Date.now() / 1000 - timestamp
+            : Infinity;
+
+          const isFreshOwnMessage =
+            type === 'append' &&
+            msg.key.fromMe &&
+            age >= -5 &&
+            age < MAX_OWN_MESSAGE_AGE_SECONDS;
+
+          if (
+            type !== 'notify' &&
+            !isFreshOwnMessage
+          ) {
+            logIncoming(
+              msg,
+              info,
+              `⏭️ skipped (upsert type "${type}")`
+            );
+
+            continue;
+          }
+
+          if (!msg.message) {
+            logIncoming(
+              msg,
+              info,
+              '⏭️ skipped (no message content)'
+            );
+
+            continue;
+          }
+
+          const isEditedText = Boolean(
+            unwrapMessage(msg.message)
+              ?.protocolMessage?.editedMessage
+          );
+
+          if (
+            SYSTEM_TYPES.has(info.messageType) &&
+            !isEditedText
+          ) {
+            logIncoming(
+              msg,
+              info,
+              '⏭️ system message (not a command)'
+            );
+
+            continue;
+          }
+
+          /*
+           * Skip the backlog WhatsApp delivers after a deploy or
+           * reconnect, so it does not delay replies to current messages.
+           */
+          if (
+            MAX_MESSAGE_AGE_SECONDS > 0 &&
+            !isStatus &&
+            timestamp &&
+            age > MAX_MESSAGE_AGE_SECONDS
+          ) {
+            logIncoming(
+              msg,
+              info,
+              `⏭️ skipped (older than ${MAX_MESSAGE_AGE_SECONDS}s)`
+            );
+
+            continue;
+          }
+
+          if (wasAlreadyProcessed(msg)) {
+            logIncoming(
+              msg,
+              info,
+              '⏭️ duplicate message ignored'
+            );
+
+            continue;
+          }
+
+          /*
+           * React to the command with a random emoji. Runs in the
+           * background so it never delays the command itself.
+           */
+          if (shouldAutoReact(sock, msg, isStatus)) {
+            void sendAutoReact(sock, msg);
+          }
+
+          // A button tap becomes the typed command it stands for.
+          let toHandle = msg;
+
+          if (TAP_TYPES.has(info.messageType)) {
+            const tapId = getTapId(msg.message);
+
+            if (tapId && tapId.startsWith(getSettings().prefix)) {
+              toHandle = {
+                ...msg,
+                message: { conversation: tapId },
+                fromButton: true,
+              };
+
+              info.text = tapId;
+            }
+          }
+
+          logIncoming(
+            msg,
+            info,
+            toHandle !== msg
+              ? '🔘 button tap, run as a typed command'
+              : '➡️ sent to command handler'
+          );
+
+          const startedAt = Date.now();
+
+          /*
+           * Run immediately.
+           * Do not await one message before accepting another.
+           */
+          Promise.resolve(handleMessage(sock, toHandle))
+            .then(() => {
+              const took = Date.now() - startedAt;
+
+              if (took >= SLOW_HANDLER_MS) {
+                log('SLOW_HANDLER', {
+                  tookMs: took,
+                  chat: info.chat,
+                  text: String(info.text || '').slice(0, 60),
+                });
+              }
+            })
+            .catch((error) => {
+              log('MESSAGE_HANDLER_ERROR', {
+                error: error.message,
+                chat: info.chat,
+              });
+            });
+        } catch (error) {
+          log('MESSAGE_EVENT_ERROR', {
+            error: error.message,
+          });
+        }
+      }
+    });
+
+  } finally {
+    starting = false;
+  }
+}
+
+/* -------------------------------------------------- */
+/* PROCESS HANDLERS                                   */
+/* -------------------------------------------------- */
+
+process.on('unhandledRejection', (reason) => {
+  log('UNHANDLED_REJECTION', {
+    error: reason?.message || String(reason),
+  });
+});
+
+process.on('uncaughtException', (error) => {
+  log('UNCAUGHT_EXCEPTION', {
+    error: error?.message || String(error),
+    stack: String(error?.stack || '')
+      .split('\n')
+      .slice(0, 5),
+  });
+
+  shutdown('UNCAUGHT_EXCEPTION', 1);
+
+  setTimeout(() => {
+    process.exit(1);
+  }, 1000);
+});
+
+/* -------------------------------------------------- */
+/* SHUTDOWN                                           */
+/* -------------------------------------------------- */
+
+function shutdown(signal, exitCode = 0) {
+  if (shuttingDown) return;
+
+  shuttingDown = true;
+  botReady = false;
+
+  log('SHUTTING_DOWN', {
+    signal,
+  });
+
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+
+  try {
+    currentSock?.ev.removeAllListeners();
+    currentSock?.end(undefined);
+  } catch {
+    // Socket may already be closed.
+  }
+
+  currentSock = null;
+
+  // Exit quickly so the old dyno releases the session before the
+  // new one connects during a deploy.
+  setTimeout(() => {
+    process.exit(exitCode);
+  }, 500);
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
+/* -------------------------------------------------- */
+/* START                                              */
+/* -------------------------------------------------- */
+
+/*
+ * Heroku starts web dynos with a PORT variable and stops them if nothing
+ * listens on it within 60 seconds. Opening a tiny HTTP port lets the bot run
+ * as the web process, so a deployer needs no extra dyno or scaling step.
+ *
+ * When PORT is not set (a worker dyno, a local run) this does nothing.
+ */
+function startPortListener() {
+  const port = Number(process.env.PORT);
+
+  if (!port) return;
+
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end(botReady ? 'NUTTERX-MD is running' : 'NUTTERX-MD is starting');
+  });
+
+  server.on('error', (error) => {
+    log('PORT_LISTENER_ERROR', {
+      error: error.message,
+    });
+  });
+
+  server.listen(port, () => {
+    log('PORT_LISTENER_READY', {
+      port,
+    });
+  });
+}
+
+startPortListener();
+
+startHealthMonitor();
+
+startMembershipWatcher();
+
+startBot().catch((error) => {
+  log('FATAL_STARTUP_ERROR', {
+    error: error.message,
+    stack: String(error.stack || '')
+      .split('\n')
+      .slice(0, 6),
+  });
+
+  process.exit(1);
+});

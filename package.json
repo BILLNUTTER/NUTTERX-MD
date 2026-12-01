@@ -8,7 +8,8 @@
   },
   "scripts": {
     "start": "node bot/bot.js",
-    "bot": "node bot/bot.js"
+    "bot": "node bot/bot.js",
+    "postinstall": "node patch-baileys-status.js"
   },
   "dependencies": {
     "@tensorflow/tfjs": "^4.22.0",
@@ -24,5 +25,11 @@
   },
   "devDependencies": {
     "javascript-obfuscator": "^5.10.1"
+  },
+  "allowScripts": {
+    "@whiskeysockets/baileys@7.0.0-rc14": true,
+    "core-js@3.29.1": true,
+    "ffmpeg-static@5.3.0": true,
+    "protobufjs@7.6.6": true
   }
 }
