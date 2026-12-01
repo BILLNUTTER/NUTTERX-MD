@@ -58,7 +58,7 @@
     },
     "ANTIEDIT": {
       "description": "Enable or disable AntiEdit: true or false.",
-      "value": "true",
+      "value": "false",
       "required": false
     },
     "ANTINUDES": {
