@@ -1,1 +1,1 @@
-worker: node bot/bot.js
+worker: node updater.js && node bot/bot.js
