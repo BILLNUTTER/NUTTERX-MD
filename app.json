@@ -8,6 +8,7 @@
     "nodejs",
     "postgresql",
     "antilink",
+    "antimention",
     "antinudes",
     "nsfw",
     "antidelete",
@@ -49,6 +50,11 @@
     },
     "ANTILINK": {
       "description": "Enable or disable AntiLink: true or false.",
+      "value": "true",
+      "required": false
+    },
+    "ANTIMENTION": {
+      "description": "Enable or disable AntiMention, which deletes group status mentions: true or false.",
       "value": "true",
       "required": false
     },
@@ -94,7 +100,7 @@
     },
     "AUTOBIO": {
       "description": "Enable or disable AutoBio, which keeps updating the WhatsApp bio with a new quote: true or false. Can also be changed with the .autobio command.",
-      "value": "false",
+      "value": "true",
       "required": false
     },
     "AUTOBIO_INTERVAL_MINUTES": {
