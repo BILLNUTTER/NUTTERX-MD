@@ -99,13 +99,8 @@
       "required": false
     },
     "AUTOBIO": {
-      "description": "Enable or disable AutoBio, which keeps updating the WhatsApp bio with a new quote: true or false. Can also be changed with the .autobio command.",
+      "description": "Enable or disable AutoBio, which keeps updating the WhatsApp bio with a new quote every 30 minutes: true or false. Can also be changed with the .autobio command.",
       "value": "true",
-      "required": false
-    },
-    "AUTOBIO_INTERVAL_MINUTES": {
-      "description": "Minutes between AutoBio updates (5 to 1440). 15 or more is recommended. Can also be changed with .autobio interval <minutes>.",
-      "value": "30",
       "required": false
     },
     "PRESENCE_DM": {
