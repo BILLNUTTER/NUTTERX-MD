@@ -1,6 +1,7 @@
 {
   "name": "NUTTERX-MD",
   "description": "WhatsApp bot powered by Baileys. Authentication and bot settings are stored in Heroku PostgreSQL.",
+  "logo": "https://res.cloudinary.com/cnw6hl8r/image/upload/f_auto,q_auto/menu",
   "keywords": [
     "whatsapp",
     "bot",
