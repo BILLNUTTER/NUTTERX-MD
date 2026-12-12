@@ -91,7 +91,7 @@
     },
     "ANTICALL": {
       "description": "Enable or disable automatic rejection of incoming WhatsApp calls.",
-      "value": "true",
+      "value": "false",
       "required": false
     },
     "AUTOREAD": {
