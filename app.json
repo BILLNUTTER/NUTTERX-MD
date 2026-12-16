@@ -18,6 +18,7 @@
     "autolikestatus",
     "autoread",
     "autobio",
+    "channelreact",
     "presence"
   ],
   "buildpacks": [
@@ -102,6 +103,16 @@
     "AUTOBIO": {
       "description": "Enable or disable AutoBio, which keeps updating the WhatsApp bio with a new quote every 30 minutes: true or false. Can also be changed with the .autobio command.",
       "value": "true",
+      "required": false
+    },
+    "CHANNELREACT": {
+      "description": "Enable or disable ChannelReact, which reacts to every new post in the WhatsApp channels the bot follows: true or false. Can also be changed with the .channelreact command.",
+      "value": "true",
+      "required": false
+    },
+    "CHANNELREACT_EMOJIS": {
+      "description": "Emojis used to react to channel posts, separated by commas (e.g. ❤️,👍,🔥). One is picked at random per post. Can also be changed with .channelreact emoji.",
+      "value": "❤️,👍,😂,😮,🙏",
       "required": false
     },
     "PRESENCE_DM": {
